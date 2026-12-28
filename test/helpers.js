@@ -1,7 +1,7 @@
 /**
  * What the scenarios work with: a bare "deploy" remote with a post-receive hook whose verdict the test sets,
- * a clone for the "other developer", a fake runtime that edits and commits as the test scripts it, and a
- * notifier that keeps what it was given.
+ * a clone for the "other developer", a fake runtime that edits and commits as the test scripts it, a
+ * notifier that keeps what it was given, and an MQTT client whose broker the test plays.
  */
 
 import fs from 'node:fs';
@@ -108,19 +108,63 @@ export const commits =
         return `I changed ${file}.`;
     };
 
-/** A notifier that keeps what it was given. */
+/** A notifier that keeps what it was given and has no results topic. */
 export function fakeNotifier() {
     const results = [];
     const states = [];
     return {
         results,
         states,
+        untaken: [],
+        publishes() {
+            return false;
+        },
         async result(task) {
             results.push(JSON.parse(JSON.stringify(task)));
-            return true;
+            return {webhook: null, broker: null};
         },
         state(doc) {
             states.push(doc);
         },
     };
+}
+
+/**
+ * mqtt.js's client as the notifier uses it, and the broker behind it: `mode` 'takes' acknowledges a QoS 1
+ * publish at once, 'silent' keeps it unanswered until `ack()`, 'refuses' answers it with an error.
+ */
+export function fakeMqtt(mode = 'takes') {
+    const waiting = [];
+    const f = {
+        mode,
+        /** Every publish: {topic, doc, retain, qos}. */
+        published: [],
+        /** The `force` of every end(). */
+        ends: [],
+        on(topic) {
+            return f.published.filter((p) => p.topic === topic).map((p) => p.doc);
+        },
+        ack() {
+            for (const cb of waiting.splice(0)) cb();
+        },
+        client: {
+            connected: true,
+            handlers: {},
+            on(ev, fn) {
+                this.handlers[ev] = fn;
+            },
+            publish(topic, payload, opts, cb) {
+                f.published.push({topic, doc: JSON.parse(payload), retain: opts.retain, qos: opts.qos});
+                if (opts.qos !== 1) return;
+                if (f.mode === 'takes') queueMicrotask(() => cb());
+                else if (f.mode === 'refuses') queueMicrotask(() => cb(new Error('refused')));
+                else waiting.push(cb);
+            },
+            end(force, _opts, cb) {
+                f.ends.push(force);
+                cb();
+            },
+        },
+    };
+    return f;
 }

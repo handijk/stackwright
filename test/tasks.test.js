@@ -1,6 +1,7 @@
 // The loop of a task against a real git remote and a scripted agent: landing, no changes, a check that
-// fails and is fixed, a deploy the remote reports as failed and the rollback, a main that moved, the
-// attempts running out, delivery rules, and the recovery after a restart.
+// fails and is fixed, a deploy the remote reports as failed and the rollback, a main that moved, an attempt
+// aborted at its time limit, the attempts running out, delivery rules, a broker that does not take a
+// result, and the recovery after a restart.
 import {test, describe, after} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,16 +9,17 @@ import path from 'node:path';
 
 import {mergeConfig} from '../config.js';
 import {Workspace} from '../lib/git.js';
+import {Notifier} from '../lib/notify.js';
 import {Tasks, sumCosts} from '../lib/tasks.js';
 import {costOf} from '../lib/runtime/claude-code.js';
-import {commits, fakeNotifier, fakeRuntime, git, makeRemote, otherPush, tempDir} from './helpers.js';
+import {commits, fakeMqtt, fakeNotifier, fakeRuntime, git, makeRemote, otherPush, tempDir} from './helpers.js';
 
 const dirs = [];
 after(() => {
     for (const d of dirs) fs.rmSync(d, {recursive: true, force: true});
 });
 
-async function setup(script, {cfg = {}, runtime: rt} = {}) {
+async function setup(script, {cfg = {}, runtime: rt, notifier: nf} = {}) {
     const remote = await makeRemote();
     dirs.push(remote.dir);
     const work = tempDir('stackwright-work');
@@ -30,10 +32,39 @@ async function setup(script, {cfg = {}, runtime: rt} = {}) {
     const workspace = new Workspace({dir: path.join(work, 'clone'), deploy: remote.url, main: remote.main});
     await workspace.ensure();
     const runtime = rt ?? fakeRuntime(script);
-    const notifier = fakeNotifier();
+    const notifier = nf ?? fakeNotifier();
     const tasks = new Tasks({cfg: config, workspace, runtime, notifier, storePath: path.join(work, 'tasks.json')});
     return {remote, workspace, runtime, notifier, tasks, work, config};
 }
+
+/** The real notifier on an MQTT client whose broker the test plays. */
+function mqttNotifier(mode) {
+    const mq = fakeMqtt(mode);
+    const log = [];
+    const notifier = new Notifier({
+        mqtt: {url: 'mqtt://b', resultsTopic: 'sw/results', stateTopic: 'sw/state'},
+        connect: () => mq.client,
+        log: (m) => log.push(m),
+    });
+    return {mq, log, notifier};
+}
+
+const onDisk = (work) => JSON.parse(fs.readFileSync(path.join(work, 'tasks.json'), 'utf-8'));
+const settled = () => new Promise((r) => setImmediate(r));
+
+/** tasks.idle() with an end: a queue that waited for a silent broker would never be idle. */
+async function drained(tasks, ms = 10_000) {
+    const until = Date.now() + ms;
+    while ((tasks.running || tasks.queued > 0) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(tasks.running, false, 'the queue waits for the broker');
+}
+
+/** An agent that goes on until the time limit aborts it. */
+const hangs = ({abortController}) =>
+    new Promise((_, reject) =>
+        abortController.signal.addEventListener('abort', () => reject(new Error('aborted at the time limit'))),
+    );
+const SHORT = {agent: {attempts: 3, attemptTimeoutMinutes: 0.005}};
 
 describe('a task', () => {
     test('lands: the agent commits on the branch, main is fast-forwarded and pushed, the hook deploys', async () => {
@@ -158,6 +189,95 @@ describe('a task', () => {
         assert.deepEqual(await remote.log(), ['Bump app', 'Someone else bumps', 'Initial']);
     });
 
+    test('lands nothing of an attempt aborted at the time limit, whatever it committed; the next one goes on from its commits', async () => {
+        const seen = {};
+        const {remote, runtime, tasks} = await setup(
+            async (call) => {
+                if (call.attempt === 1) {
+                    await commits('part-1.txt', 'one\n', 'Part 1')(call);
+                    fs.writeFileSync(path.join(call.cwd, 'part-2.txt'), 'half written');
+                    return hangs(call);
+                }
+                seen.remote = await remote.log();
+                seen.half = fs.existsSync(path.join(call.cwd, 'part-2.txt'));
+                seen.branch = await git(call.cwd, 'log', 'main..HEAD', '--format=%s');
+                return commits('part-2.txt', 'two\n', 'Part 2')(call);
+            },
+            {cfg: SHORT},
+        );
+        const t = tasks.submit({description: 'Both parts'});
+        await tasks.idle();
+        const done = tasks.get(t.task_id);
+        assert.equal(done.status, 'completed', done.error);
+        assert.equal(runtime.calls.length, 2);
+        // The aborted attempt's commit was neither checked nor pushed, and its uncommitted half is gone.
+        assert.deepEqual(seen, {remote: ['Initial'], half: false, branch: 'Part 1'});
+        assert.equal(runtime.calls[1].resume, null);
+        assert.match(runtime.calls[1].prompt, /Attempt 1 exceeded the 0\.005-minute limit and was aborted/);
+        assert.match(runtime.calls[1].prompt, /commits made before an abort are on this branch/);
+        assert.match(runtime.calls[1].prompt, /not committed at the abort is gone/);
+        assert.doesNotMatch(runtime.calls[1].prompt, /Inspect the code you wrote/);
+        assert.deepEqual(await remote.log(), ['Part 2', 'Part 1', 'Initial']);
+        assert.match(done.summary, /Landed after 2 attempts/);
+    });
+
+    test('lands the commits an aborted attempt left when the next attempt finds nothing missing', async () => {
+        const {remote, runtime, tasks} = await setup(
+            async (call) => {
+                if (call.attempt > 1) return 'Nothing is missing.';
+                await commits('app.txt', 'v2\n', 'Whole change')(call);
+                return hangs(call);
+            },
+            {cfg: SHORT},
+        );
+        const t = tasks.submit({description: 'Bump the app'});
+        await tasks.idle();
+        const done = tasks.get(t.task_id);
+        assert.equal(done.status, 'completed', done.error);
+        assert.equal(runtime.calls.length, 2);
+        assert.deepEqual(await remote.log(), ['Whole change', 'Initial']);
+        assert.match(done.summary, /Landed after 2 attempts[\s\S]*Nothing is missing\./);
+    });
+
+    test('fails and says why when the last attempt is aborted, with its commits kept on the branch', async () => {
+        const {remote, notifier, workspace, tasks} = await setup(
+            async (call) => {
+                await commits('app.txt', 'v2\n', 'Half the change')(call);
+                return hangs(call);
+            },
+            {cfg: {agent: {attempts: 1, attemptTimeoutMinutes: 0.005}}},
+        );
+        const t = tasks.submit({description: 'Bump the app'});
+        await tasks.idle();
+        const done = tasks.get(t.task_id);
+        assert.equal(done.status, 'failed');
+        assert.match(done.error, /not landed after 1 attempts/);
+        assert.match(done.summary, /Attempt 1 exceeded the 0\.005-minute limit and was aborted/);
+        assert.deepEqual(await remote.log(), ['Initial']);
+        assert.equal(await git(workspace.dir, 'log', `main..${t.branch}`, '--format=%s'), 'Half the change');
+        assert.equal(notifier.results[0].status, 'failed');
+        assert.equal(notifier.states.at(-1).status, 'action_required');
+    });
+
+    test('says so, and starts clean, when an attempt is aborted without a commit', async () => {
+        const {runtime, tasks} = await setup(
+            async (call) => {
+                if (call.attempt > 1) return commits('app.txt', 'v2\n', 'Bump app')(call);
+                fs.writeFileSync(path.join(call.cwd, 'scratch.txt'), 'half');
+                return hangs(call);
+            },
+            {cfg: SHORT},
+        );
+        const t = tasks.submit({description: 'Bump the app'});
+        await tasks.idle();
+        assert.equal(tasks.get(t.task_id).status, 'completed', tasks.get(t.task_id).error);
+        assert.match(
+            runtime.calls[1].prompt,
+            /Nothing was committed, and whatever was not committed at the abort is gone/,
+        );
+        assert.equal(fs.existsSync(path.join(runtime.calls[1].cwd, 'scratch.txt')), false);
+    });
+
     test('fails and escalates when the attempts run out', async () => {
         const {remote, notifier, tasks} = await setup(async (call) =>
             commits('app.txt', `v${call.attempt + 1}\n`, `Attempt ${call.attempt}`)(call),
@@ -226,6 +346,38 @@ describe('a task', () => {
         assert.throws(() => tasks.submit({description: '  '}), /description required/);
     });
 
+    test('goes on to the next task while the broker has not taken a result; the record and the state say which', async () => {
+        const {mq, notifier} = mqttNotifier('silent');
+        let n = 0;
+        const {tasks, work} = await setup(async (call) => commits(`file-${++n}.txt`, 'x\n')(call), {notifier});
+        const a = tasks.submit({description: 'A'});
+        const b = tasks.submit({description: 'B'});
+        const quiet = tasks.submit({description: 'C', notify: 'never'});
+        await drained(tasks);
+        for (const t of [a, b, quiet]) assert.equal(tasks.get(t.task_id).status, 'completed');
+        assert.deepEqual(
+            mq.on('sw/results').map((d) => d.task_id),
+            [a.task_id, b.task_id],
+        );
+        assert.equal(tasks.get(a.task_id).result_taken, false);
+        assert.equal(tasks.get(b.task_id).result_taken, false);
+        assert.equal('result_taken' in tasks.get(quiet.task_id), false);
+        assert.equal(onDisk(work).find((r) => r.task_id === a.task_id).result_taken, false);
+        const state = mq.on('sw/state').at(-1);
+        assert.equal(state.status, 'idle');
+        assert.deepEqual(state.results_untaken, {count: 2, tasks: [a.task_id, b.task_id]});
+        assert.equal(state.message, 'idle, no tasks in flight; 2 result(s) not taken by the MQTT broker');
+
+        mq.ack();
+        await settled();
+        assert.equal(tasks.get(a.task_id).result_taken, true);
+        assert.equal(onDisk(work).find((r) => r.task_id === b.task_id).result_taken, true);
+        assert.deepEqual(
+            {...mq.on('sw/state').at(-1), at: 0},
+            {status: 'idle', message: 'idle, no tasks in flight', auth: 'subscription', at: 0},
+        );
+    });
+
     test('is refused while the runtime has no credential, and the state says so', async () => {
         const {notifier, tasks} = await setup(null, {
             runtime: fakeRuntime(async () => 'x', {auth: 'none', ready: false}),
@@ -279,10 +431,116 @@ describe('after a restart', () => {
         await again.recover();
         assert.equal(again.get(landed.task_id).status, 'completed');
         assert.match(again.get(landed.task_id).summary, /lost to a restart/);
+        // The restart cut the push off: nobody read what the hook answered.
+        assert.match(again.get(landed.task_id).error, /the deploy's verdict is not known/);
+        assert.match(again.get(landed.task_id).summary, /whether the deploy went through is not known/);
         assert.equal(again.get('x-lost').status, 'failed');
         assert.equal(again.get('x-queued').status, 'failed');
-        assert.equal(notifier.results.filter((r) => r.error?.includes('restarted')).length, 2);
+        assert.equal(notifier.results.filter((r) => r.error?.includes('restarted while')).length, 2);
         assert.deepEqual(await remote.log(), ['Landed', 'Initial']);
+    });
+
+    test('a running task whose branch has no commit of its own is failed, though that branch is on main', async () => {
+        const {remote, workspace, notifier, tasks, work, config} = await setup(commits('app.txt', 'v2\n', 'Landed'));
+        // A task that did land, as a version before 0.1.3 recorded it: no `branched_from`, its commits listed.
+        const old = tasks.submit({description: 'Landed under the old version'});
+        await tasks.idle();
+        const base = await remote.head();
+        const records = onDisk(work);
+        assert.match(records[0].branched_from, /^[0-9a-f]{40}$/);
+        records[0].status = 'running';
+        for (const k of ['finished_at', 'summary', 'branched_from']) delete records[0][k];
+        // Three that were caught before their first commit: with the commit the branch was made from, from
+        // before 0.1.3 without it, and before the branch itself existed.
+        await git(workspace.dir, 'branch', 'stackwright/fresh-a', base);
+        await git(workspace.dir, 'branch', 'stackwright/old-b', base);
+        records.push(
+            {
+                task_id: 'a-fresh',
+                branch: 'stackwright/fresh-a',
+                description: 'Fresh',
+                status: 'running',
+                started_at: 3,
+                branched_from: base,
+            },
+            {task_id: 'b-old', branch: 'stackwright/old-b', description: 'Old', status: 'running', started_at: 2},
+            {task_id: 'c-none', branch: 'stackwright/none-c', description: 'None', status: 'running', started_at: 1},
+        );
+        fs.writeFileSync(path.join(work, 'tasks.json'), JSON.stringify(records));
+        // Without a deploy pattern git's verdict is the verdict, so a landed branch has nothing unknown.
+        const plain = mergeConfig({repository: {deploy: remote.url, main: remote.main}});
+        const again = new Tasks({
+            cfg: plain,
+            workspace,
+            runtime: fakeRuntime(async () => 'x'),
+            notifier,
+            storePath: path.join(work, 'tasks.json'),
+        });
+        await again.recover();
+        assert.equal(again.get('a-fresh').status, 'failed');
+        assert.equal(
+            again.get('a-fresh').error,
+            'stackwright restarted while the task was in flight, before its first commit',
+        );
+        assert.equal(again.get('b-old').status, 'failed');
+        assert.match(again.get('b-old').error, /restarted while the task was in flight; its record lists no commit/);
+        assert.equal(again.get('c-none').status, 'failed');
+        assert.equal(again.get('c-none').error, 'stackwright restarted while the task was in flight');
+        assert.equal(again.get(old.task_id).status, 'completed');
+        assert.equal(again.get(old.task_id).error, undefined);
+        assert.doesNotMatch(again.get(old.task_id).summary, /not known/);
+        assert.deepEqual(
+            notifier.results
+                .slice(-4)
+                .map((r) => r.status)
+                .sort(),
+            ['completed', 'failed', 'failed', 'failed'],
+        );
+        assert.equal(config.repository.deployDonePattern, '\\[deploy\\] done:');
+    });
+
+    test('a result the broker had not taken is published again, once', async () => {
+        const first = mqttNotifier('silent');
+        const {workspace, tasks, work, config} = await setup(commits('app.txt', 'v2\n', 'Bump app'), {
+            notifier: first.notifier,
+        });
+        const t = tasks.submit({description: 'Bump the app'});
+        const quiet = tasks.submit({description: 'Nothing to say', notify: 'never'});
+        await drained(tasks);
+        // stackwright stops with the result still out: the record keeps that.
+        await first.notifier.close();
+        assert.deepEqual(first.mq.ends, [true]);
+        assert.equal(onDisk(work).find((r) => r.task_id === t.task_id).result_taken, false);
+
+        const restart = async (mode) => {
+            const next = mqttNotifier(mode);
+            const again = new Tasks({
+                cfg: config,
+                workspace,
+                runtime: fakeRuntime(async () => 'x'),
+                notifier: next.notifier,
+                storePath: path.join(work, 'tasks.json'),
+                log: (m) => next.log.push(m),
+            });
+            await again.recover();
+            await settled();
+            return {...next, again};
+        };
+        const second = await restart('takes');
+        assert.deepEqual(
+            second.mq.on('sw/results').map((d) => [d.task_id, d.status]),
+            [[t.task_id, 'completed']],
+        );
+        assert.match(
+            second.log.join('\n'),
+            /the broker had not taken its result before the restart; publishing it again/,
+        );
+        assert.equal(second.again.get(t.task_id).result_taken, true);
+        assert.equal(onDisk(work).find((r) => r.task_id === t.task_id).result_taken, true);
+        assert.equal('result_taken' in second.again.get(quiet.task_id), false);
+        // Taken now: the next start has nothing to send.
+        const third = await restart('takes');
+        assert.deepEqual(third.mq.on('sw/results'), []);
     });
 });
 

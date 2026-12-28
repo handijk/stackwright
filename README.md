@@ -10,9 +10,9 @@ stackwright runs Claude Code through the Agent SDK. It is not an Anthropic produ
 2. **Agent.** The agent gets the brief (your `description` and `context`), the repository's own instructions (`CLAUDE.md` or `AGENTS.md`, read by Claude Code as usual) and your `prompt` file. It reads, edits and commits on the branch. It is told never to merge, push or leave the clone. Permission prompts are off inside the container: the clone is the sandbox, and there is no Docker socket.
 3. **Checks.** With commits on the branch, stackwright runs every `checks` entry whose `paths` the commits touch (tests, a typecheck), itself, after the agent has stopped. A failed check is a failed attempt.
 4. **Merge and push.** The branch is replayed on the remote's current main, main is fast-forwarded to it and pushed to the deploy remote, then to the mirror remote if there is one. The branch stays in the clone.
-5. **Result.** The task record (`status`, `commits`, `summary` or `error`, `cost`) is readable over HTTP and delivered to your webhook and/or an MQTT topic.
+5. **Result.** The task record (`status`, `commits`, `summary` or `error`, `cost`) is readable over HTTP and delivered to your webhook and/or an MQTT topic; see [Results on MQTT](#results-on-mqtt) for what happens when nobody is there to take it.
 
-**Attempts.** A task gets `attempts` tries of `attemptTimeoutMinutes` each. A failed check, a timed-out attempt, a rebase that conflicts or a deploy that failed ends the attempt; the next one resumes the agent's session with the failure in front of it. A push that merely lost a race with another push is replayed on the new main without the agent. After the last attempt the task fails and the state says `action_required`.
+**Attempts.** A task gets `attempts` tries of `attemptTimeoutMinutes` each. A failed check, a rebase that conflicts or a deploy that failed ends the attempt; the next one resumes the agent's session with the failure in front of it. An attempt that reaches the time limit is aborted and lands nothing, whatever it had committed: its commits stay on the branch, unchecked and unpushed, what was not committed is discarded, and the next attempt starts a new session that is told so and goes on from those commits. A push that merely lost a race with another push is replayed on the new main without the agent. After the last attempt the task fails, the result says what the last failure was, and the state says `action_required`.
 
 **A deploy that fails.** A post-receive hook cannot refuse a push, so its verdict comes as text: when `deployDonePattern` is set and the push output does not match it, the deploy failed. stackwright then puts main back to the commit before the merge and feeds the output to the next attempt. If someone else pushed in between, it leaves main alone and stops with `action_required`. Without the pattern, git's verdict is the verdict.
 
@@ -55,7 +55,17 @@ A delivered result:
 
 `cost` is Claude Code's own estimate at list prices, added up over the attempts; a subscription run reports it too, as what the task would have cost on an API key. An attempt the timeout aborted contributes nothing. `null` until the agent has answered once.
 
-The state on MQTT (retained): `{"status": "idle" | "running" | "action_required", "message", "tasks": [...], "auth", "at"}`.
+The state on MQTT (retained): `{"status": "idle" | "running" | "action_required", "message", "tasks": [...], "auth", "at"}`, and `"results_untaken": {"count", "tasks": [...]}` while there are results the broker has not taken.
+
+### Results on MQTT
+
+A result is published once, not retained, at QoS 1, and stackwright follows it until the broker has acknowledged it:
+
+- **A reader that was away.** Subscribe to the results topic at QoS 1 with a persistent session (a fixed client id and `clean: false`, or a session expiry in MQTT 5) and the broker keeps the results that were published while you were disconnected. A QoS 0 subscription, or a clean session, gets only what is published while it is connected: a result that arrives during your restart is gone.
+- **A broker that was away.** The task queue does not wait for the broker. A result it has not taken stays queued in the client and is sent when the connection is back. Meanwhile the log says so, the task's record says `"result_taken": false` (`true` once the broker has it; absent when nothing was published), and the state lists the task under `results_untaken`. If stackwright stops first, the next start publishes those results again.
+- **At least once.** A result can therefore arrive twice: use `task_id` as the key.
+
+`GET /tasks/<id>` has every result, delivered or not.
 
 ## Configuration
 
@@ -85,8 +95,8 @@ notify:
   webhook: http://localhost:3000/coder/result # every result, as JSON; retried twice
   mqtt:
     url: mqtt://localhost:1883
-    resultsTopic: stackwright/results
-    stateTopic: stackwright/state
+    resultsTopic: stackwright/results # every result, QoS 1, not retained
+    stateTopic: stackwright/state # retained
 api:
   listen: 127.0.0.1:8091 # unset: STACKWRIGHT_LISTEN, which the image sets to 0.0.0.0:8091
   token: null
@@ -98,7 +108,7 @@ The system prompt is stackwright's: the rules of the workspace, the checks, how 
 The checks run inside the container, so the toolchain has to be there. The image has git, ssh, Node and Claude Code; for anything else build on it:
 
 ```dockerfile
-FROM ghcr.io/handijk/stackwright:0.1.2
+FROM ghcr.io/handijk/stackwright:0.1.3
 COPY --from=oven/bun:1.3.11 /usr/local/bin/bun /usr/local/bin/bun
 ```
 
@@ -107,7 +117,7 @@ COPY --from=oven/bun:1.3.11 /usr/local/bin/bun /usr/local/bin/bun
 ```yaml
 services:
   stackwright:
-    image: ghcr.io/handijk/stackwright:0.1.2
+    image: ghcr.io/handijk/stackwright:0.1.3
     restart: unless-stopped
     ports: ['127.0.0.1:8091:8091']
     volumes:
@@ -121,14 +131,14 @@ services:
 
 Without a container: `npx stackwright` on a Linux machine with git and ssh, with `STACKWRIGHT_CONFIG` pointing at the yaml (default `/config/stackwright.yaml`), `STACKWRIGHT_WORKSPACE` and `STACKWRIGHT_DATA` for the clone and the task records (`/workspace`, `/data`) and `STACKWRIGHT_LISTEN` (`127.0.0.1:8091`). The package brings Claude Code with it, through the Agent SDK; the setup-token login wants `script` from util-linux, which is the Linux part.
 
-The container runs as uid 1000; the mounted directories are chowned on first start. Task records survive a restart: a task whose branch landed while stackwright was away is completed, one caught mid-flight is failed, and both are reported.
+The container runs as uid 1000; the mounted directories are chowned on first start. Task records survive a restart, and what the restart interrupted is reported. A task whose commits had reached the remote's main is completed; with `deployDonePattern` set its result says in `error` that the deploy's verdict is not known, because the restart cut the push off before its answer was read. A task caught mid-flight is failed, one caught before its first commit included: the record keeps the commit the branch was made from (`branched_from`), and a branch still there did nothing. A queued task is failed too.
 
 ## Credentials
 
 stackwright signs in exactly as Claude Code does, with one of two variables in its environment, and has no login of its own:
 
 - **`ANTHROPIC_API_KEY`**: a key from the [Claude Console](https://platform.claude.com). This is the way Anthropic documents for products built on the Agent SDK. Max and Team plans include [monthly API credits](https://support.claude.com/en/articles/17154008-monthly-api-credits-for-max-and-team-plans) that cover Agent SDK use through a linked Console organization, and that stop instead of billing when they are used up.
-- **`CLAUDE_CODE_OAUTH_TOKEN`**: a long-lived token you make on your own Pro, Max, Team or Enterprise plan with [`claude setup-token`](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token), the same way the [Claude Code GitHub Action](https://code.claude.com/docs/en/github-actions) takes one. Tasks then draw on your plan's usage limits. The command can be run from the image: `docker run --rm -it --entrypoint claude ghcr.io/handijk/stackwright:0.1.2 setup-token`.
+- **`CLAUDE_CODE_OAUTH_TOKEN`**: a long-lived token you make on your own Pro, Max, Team or Enterprise plan with [`claude setup-token`](https://code.claude.com/docs/en/authentication#generate-a-long-lived-token), the same way the [Claude Code GitHub Action](https://code.claude.com/docs/en/github-actions) takes one. Tasks then draw on your plan's usage limits. The command can be run from the image: `docker run --rm -it --entrypoint claude ghcr.io/handijk/stackwright:0.1.3 setup-token`.
 
 `agent.auth` pins one of the two: the other is dropped from the environment at start, and a run Claude Code reports as billed to the other is aborted. Without a credential stackwright takes no tasks (`503`, state `action_required`). Without the pin, Claude Code's own precedence applies and the log says what a task ran on.
 
