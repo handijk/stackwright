@@ -104,6 +104,28 @@ describe('the notifier', () => {
         assert.equal(f.posts.length, 6);
     });
 
+    test('knows whether the broker is there, keeps the last error until it is, and says once that it went', () => {
+        const f = fakes();
+        const log = [];
+        const n = new Notifier({mqtt: MQTT, connect: () => f.client, log: (m) => log.push(m)});
+        assert.deepEqual(n.mqtt, {connected: false, error: null});
+        f.client.handlers.connect();
+        assert.deepEqual(n.mqtt, {connected: true, error: null});
+        f.client.handlers.close();
+        f.client.handlers.error(new Error('connect ECONNREFUSED 127.0.0.1:1883'));
+        // mqtt.js closes again after every try that fails.
+        f.client.handlers.close();
+        assert.deepEqual(n.mqtt, {connected: false, error: 'connect ECONNREFUSED 127.0.0.1:1883'});
+        assert.deepEqual(log, [
+            'mqtt connected mqtt://b',
+            'mqtt: the connection to mqtt://b is gone; trying again every 5 s',
+            'mqtt: connect ECONNREFUSED 127.0.0.1:1883',
+        ]);
+        f.client.handlers.connect();
+        assert.deepEqual(n.mqtt, {connected: true, error: null});
+        assert.equal(new Notifier({webhook: 'http://hook/x'}).mqtt, null);
+    });
+
     test('does not wait for a broker that has not taken the result, lists it as untaken, and says so', async () => {
         const f = fakes('silent');
         const log = [];

@@ -78,8 +78,8 @@ export async function otherPush(remote, file, content, message) {
 
 /**
  * The runtime as the engine sees it. `script(call)` runs per attempt with {prompt, cwd, resume, attempt}
- * and does what the agent would: edit files, commit. Its return is the agent's last text, or
- * {text, cost} when the run should report a cost.
+ * and does what the agent would: edit files, commit, and report through `call.onEvent` what Claude Code
+ * would. Its return is the agent's last text, or {text, cost} when the run should report a cost.
  */
 export function fakeRuntime(script, {auth = 'subscription', ready = true} = {}) {
     const calls = [];
@@ -87,8 +87,8 @@ export function fakeRuntime(script, {auth = 'subscription', ready = true} = {}) 
         calls,
         authInUse: auth,
         ready,
-        async run({prompt, cwd, systemPrompt, resume, abortController}) {
-            const call = {prompt, cwd, systemPrompt, resume, attempt: calls.length + 1, abortController};
+        async run({prompt, cwd, systemPrompt, resume, abortController, onEvent = () => {}}) {
+            const call = {prompt, cwd, systemPrompt, resume, attempt: calls.length + 1, abortController, onEvent};
             calls.push(call);
             const out = (await script(call)) ?? 'done';
             const {text, cost} = typeof out === 'string' ? {text: out, cost: null} : out;

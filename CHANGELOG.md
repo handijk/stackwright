@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.2.0
+
+A failure that changed what a task did, or what its result is worth, no longer ends in the container log
+alone: it is in the task's record and result, in the state, and in `/health`.
+
+### Fixed
+
+- A rollback that did not go through was one log line, and the result read "not landed after N attempts"
+  while the remote's main still held the commit whose deploy had failed. When the remote refuses the push
+  that rewinds main, when the deploy of the rollback itself does not report done, or when the remote cannot
+  be read after a failed deploy (then nothing is forced), and no later attempt lands, the task's `error`
+  says where main was left and the state says `action_required`.
+- The mirror was pushed after the result had gone out, and a refused push was one log line. It is pushed
+  before the result now: a task that landed while the mirror refused is `completed` with an `error` that
+  says so, and the state says `action_required` until a later landing has pushed the mirror again.
+- Work the agent left uncommitted was removed unseen and the commits landed without it (a new file that
+  `git commit -am` leaves out), and an agent that edited and never committed read as `no-changes`. An
+  attempt that stops with changed or untracked files now lands nothing: the list goes back to the agent,
+  which commits or removes it, and after the last attempt the task fails with that list. A clean tree
+  without a commit is still `no-changes`. What a check wrote into the clone is removed, and the log says
+  what it was. What an aborted attempt had not committed is listed in the log and for the next attempt.
+- `action_required` was cleared by the next task that started, whoever sent it. It now stays until a task
+  lands, also while other tasks run (the message carries both) and over a restart: the sentence is on the
+  record of the task it came from, as `escalation`.
+- Task records that could not be written were one log line, and the task went on without a record: after
+  a restart it answered 404, or was reported a second time from an older file. `POST /tasks` now answers
+  `500` and does not take the task, and the state says `action_required` with the reason for as long as
+  it lasts. A task already under way goes on and hands its result out.
+- A check's time limit ended the shell and nothing the shell had started, and stackwright then waited for
+  whatever still held the output: a stalled install kept the task `running` and the queue behind it for
+  ever. A command with a time limit now runs as a process group that is ended as a whole, the wait ends
+  with the command, and the check's output starts by saying that it ran into the limit.
+- Task records that could not be read at start were logged and then overwritten by the next write. The
+  file is now moved aside (`tasks.json.unreadable-<time>`) and the state says that tasks in flight before
+  the start are not reported.
+- A failure of stackwright itself around a task (before its first step, or while its result was handed
+  out) left the task `running` for ever with one log line. The task is failed with what was thrown and
+  reported like any other; a task that had its outcome keeps it, and the state says that its result could
+  not be handed out.
+- Git answers that were also the failure value: commits and changed files that could not be listed read
+  as "none" (no check ran), a failed `reset` or `clean` left the previous task's files for the next one, a
+  failed checkout before the rollback moved the task branch instead of main, any git error read as "not
+  on main", and a remote that could not be fetched was answered from the clone's stale copy. Each of
+  these now fails the task with what git said. After a restart with a remote that cannot be asked, a task
+  whose branch is not on the clone's copy of main is failed as "not known", not as "did not land".
+- A webhook that never took a result was three log lines. The record now says `webhook_taken: false`
+  and the state says `action_required`.
+- An MCP server Claude Code could not use when a run started (`failed`, `needs-auth`) was not mentioned
+  anywhere: it is in the log and at the end of the task's `summary`.
+- A command ended by a signal was worded "after N ms" whenever it had a time limit, whoever ended it.
+
+### Changed
+
+- The state: `action_required` can come with `tasks` and a message that also names the tasks in flight.
+  A reader that took `action_required` to mean "nothing is running" should read `tasks`.
+- The system prompt tells the agent to stop with a clean `git status`.
+- `npm test` gives every test two minutes, and `Tasks.idle(ms)` rejects with what is still in flight
+  instead of waiting for ever: a task that never ends fails a test run, it does not hang it.
+
+### Added
+
+- `GET /health`: `status` and `message` (the state's, for a reader without a broker), `results_untaken`
+  while the broker has not taken results, and `mqtt: {connected, error}` for the connection to the broker.
+  The log says once when that connection is gone.
+- On the task record: `escalation` and `webhook_taken`.
+
 ## 0.1.3
 
 ### Fixed

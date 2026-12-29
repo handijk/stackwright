@@ -81,6 +81,7 @@ describe('the prompt', () => {
         assert.match(p, /clone of a repository at \/w, on a branch made from `master`/);
         assert.match(p, /- bun test {2}\(for changes under s\/\)/);
         assert.match(p, /never to weaken/);
+        assert.match(p, /Stop with a clean `git status`\. Only commits are checked and landed/);
         assert.ok(p.endsWith('House rules.'));
         assert.doesNotMatch(systemPrompt({cwd: '/w', main: 'main'}), /checks run/);
     });
